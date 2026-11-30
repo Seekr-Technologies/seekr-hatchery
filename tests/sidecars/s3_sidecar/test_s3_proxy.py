@@ -232,7 +232,16 @@ class TestS3Proxy:
             assert pool.calls[0]["headers"]["Content-MD5"] == "preserved-checksum"
             assert "AKIAHOSTCREDENTIAL" in pool.calls[0]["headers"]["Authorization"]
 
-    def test_bulk_delete_denies_malformed_xml_before_forwarding(self) -> None:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"<Delete/>",
+            b"<Delete>" + b"<X/>" * 2_000_000 + b"</Delete>",
+            b"<Delete><Object><Key>" + b"<Key>" * 100_000,
+            b"<Delete>" + b"<Object><Key>file</Key></Object>" * 1001 + b"</Delete>",
+        ],
+    )
+    def test_bulk_delete_denies_malformed_xml_before_forwarding(self, body: bytes) -> None:
         pool = _Pool()
         rules = (
             S3Config(profiles={"development": {"rules": [{"path": "s3://artifacts", "permissions": ["DELETE"]}]}})
@@ -241,7 +250,7 @@ class TestS3Proxy:
         )
         with proxy.s3_server({"development": (_profile(), rules)}, _pool=pool) as server:
             connection = http.client.HTTPConnection("127.0.0.1", server.port)
-            connection.request("POST", "/artifacts?delete", b"<Delete/>", _auth_headers(server.profiles["development"]))
+            connection.request("POST", "/artifacts?delete", body, _auth_headers(server.profiles["development"]))
             response = connection.getresponse()
             assert (response.status, response.read()) == (403, b'{"error":"S3 proxy policy denied request"}')
         assert pool.calls == []

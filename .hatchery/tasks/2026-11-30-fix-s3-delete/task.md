@@ -1,6 +1,6 @@
 # Task: fix-s3-delete
 
-**Status**: blocked (security audit finding)
+**Status**: complete
 **Branch**: fix-s3-delete
 **Created**: 2026-11-30 09:23
 
@@ -12,33 +12,34 @@ Fix sandbox S3 bulk deletion returning 403 despite successful single-object dele
 
 ### Decision and rationale
 
-The policy classifier did not recognize bucket-level `POST /<bucket>?delete`; with configured rules it returned no targets and the proxy rejected the request before reading its XML body. This explains the reported behavior at the code level; no live AWS probe was run.
+The original classifier did not recognize bucket-level `POST /<bucket>?delete`; configured rules rejected it before XML inspection. This explains the reported behavior at the code level; live AWS/MLflow cleanup remains unverified.
 
-DeleteObjects now produces a DELETE target for every XML object key. Every target must match an additive bucket/prefix rule; a single denied key rejects the entire batch before upstream contact. WRITE or bucket-level permission is not required.
+Bulk deletion requires DELETE permission for every XML key, not bucket-level WRITE permission. A single denied key rejects the entire request before signing or upstream contact. Authorization is all-or-nothing: parsing may reject early, but forwarding waits for complete successful validation.
 
-### Implementation
+### Implementation and patterns
 
-- `src/seekr_hatchery/sidecars/s3_sidecar/policy.py`: recognize unambiguous DeleteObjects requests, including SDK `x-id`; parse standard namespaced or unnamespaced XML with optional VersionId and Quiet. Reject malformed/ambiguous structures, DTDs, unknown encodings, empty batches, and batches exceeding S3's 1,000-object limit.
-- XML keys remain literal decoded XML text: do not URL-decode percent escapes or normalize key paths. Object versions use the same path-level DELETE authorization.
-- `src/seekr_hatchery/sidecars/s3_sidecar/proxy.py`: buffer only bulk-delete bodies, capped at 8 MiB, validate framing, authorize before forwarding, and replay original bytes so checksum headers remain valid. Ordinary object uploads remain streaming.
-- Absent rules still preserve host permissions, including upstream validation of unsupported payloads; the bulk-delete transport size limit applies regardless.
-- Regression tests in `tests/sidecars/s3_sidecar/test_s3_policy.py` and `test_s3_proxy.py` cover DELETE-only access, mixed allowed/denied batches, WRITE-only rejection, versions, namespaces, literal keys, malformed XML/query shapes, and size limits.
-- Updated `docs/sidecars/s3.md` and `README.md` to document bulk-delete support and limits.
+- `src/seekr_hatchery/sidecars/s3_sidecar/policy.py`: `request_allowed(...)` is the proxy's single authorization entry point. Ordinary requests reuse existing classification/rule evaluation. Bulk requests use private event-driven XML helpers, retaining no element tree or complete list of keys during authorization. Parser state is local to one request; no external side effects occur during policy checks.
+- Validate structure at element start and authorize each completed Key immediately. Support standard S3 namespaces and unnamespaced XML, optional VersionId/Quiet, and SDK `x-id`. Reject DTDs, unknown encodings, attributes, duplicate fields, unexpected nesting/text, empty batches, and object 1,001.
+- Bound Key/VersionId text to 1,024 UTF-8 bytes and Quiet to five bytes. Feed 16 KiB chunks; reject more than 64 KiB of consecutive event-free chunks to bound parser buffering for unfinished tags/attributes/comments (bounded chunk read-ahead applies).
+- XML keys remain decoded XML text: never URL-decode percent escapes or normalize paths. Versions use the same path-level DELETE authorization.
+- `src/seekr_hatchery/sidecars/s3_sidecar/proxy.py`: bulk bodies remain buffered up to 8 MiB, framing-checked, and replayed unchanged so checksum headers remain valid. Incremental parsing does not mean incremental forwarding. Ordinary uploads still stream.
+- Absent rules preserve host permissions and upstream validation; empty rules deny without XML parsing. The bulk transport byte limit applies regardless.
+- Contract tests live in `tests/sidecars/s3_sidecar/test_s3_policy.py` and `test_s3_proxy.py`. Coverage includes permission combinations, encoded/literal keys, namespaces, versions, malformed suffixes, adversarial element counts/nesting/attributes/comments, early denial, maximum batch/key sizes, parser allocation bounds, and no upstream contact on rejection.
+- Updated `README.md` and `docs/sidecars/s3.md`.
 
-### Validation and limitations
+### Security audit and remediation
 
-- 76 S3 tests pass; Ruff lint and formatting checks pass; diff whitespace checks pass.
-- Broader suite excluding `tests/test_kubectl_sidecar.py`: 1,476 passed, 46 skipped (before the final additional unknown-encoding regression).
-- Full suite crashed in unrelated kubectl TLS setup while importing native `cryptography` code: fatal `Illegal instruction` in this container. No Python assertion failures preceded that crash.
-- Live sandbox/MLflow cleanup against AWS remains unverified.
+An independent read-only audit of initial commit `a0850b0` found a P1 availability issue: the initial full-tree XML parser allocated all nodes before checking shape/count. The 8,000,017-byte payload `b"<Delete>" + b"<X/>" * 2_000_000 + b"</Delete>"` was rejected only after building two million elements: 0.521s, peak process RSS 241,832 KiB (~236 MiB).
 
-### Independent security audit (requested follow-up)
+User approved scoped remediation using incremental validation and immediate denial; concurrency controls were explicitly excluded. The same probe now rejects the first invalid element in 0.000192s with peak process RSS 61,572 KiB (~60 MiB). These RSS values include interpreter/import/input overhead, not isolated parser allocation. Adversarial tests separately assert parser allocations below 4 MiB.
 
-- Fresh-context read-only reviewer audited exact commit `a0850b0` for authorization bypasses, XML parser risks, framing/replay issues, and resource exhaustion. Parent executed requested local probes because reviewer tools were read-only.
-- **Verdict: BLOCK. Accepted P1 finding:** `policy.py` constructs the entire XML tree before validating structure/count. An authenticated client can submit `b"<Delete>" + b"<X/>" * 2_000_000 + b"</Delete>"` (8,000,017 bytes, below the cap), allocating two million nodes before rejection. Probe returned `None` in 0.521s with peak process RSS 241,832 KiB (~236 MiB; includes interpreter/import baseline). No concurrent exhaustion or OOM was attempted.
-- Full-tree allocation/buffering is introduced here; unbounded inbound threading is pre-existing and amplifies concurrent exposure. Even profiles with no DELETE permission reach parsing.
-- Recommended mitigation, pending approval: validate XML incrementally with strict depth/element/object/text budgets and early rejection, retain DTD rejection and byte cap, and bound concurrent buffered/parsing requests.
-- No out-of-prefix deletion or arbitrary host-signing bypass was proven. Per-key authorization, literal XML keys, original-byte replay, DTD rejection, configured upstream binding, and basic framing protections were reviewed positively.
-- Audit validation: 76 S3 tests passed; valid ISO-8859-1 and UTF-16 keys decode locally as expected. No live AWS, real-upstream checksum/differential validation, or concurrent exhaustion testing.
-- Residual coverage gaps: S3 interpretation of unusual XML/HTTP encodings, comments/processing instructions/mixed text, unusual URL forms, bulk-specific raw-socket framing and slow-drip cases. These are unproven risks, not confirmed bypasses.
-- Temporary full report: `/tmp/fix-s3-delete-security-audit.md`; durable findings and disposition are recorded here. No production code changed during the audit.
+A fresh read-only re-review inspected the mitigation diff and tests: **OK with notes**, original amplification resolved, no concrete authorization/XML-validation regression identified. Parent executed tests/probes; reviewers inspected evidence but had no execution tools. No out-of-prefix deletion or arbitrary host-signing bypass was proven.
+
+### Validation and residual risks
+
+- 102 S3 tests pass; repository Ruff lint, changed-file formatting, and diff whitespace checks pass.
+- Broader suite excluding `tests/test_kubectl_sidecar.py`: 1,503 passed, 46 skipped.
+- Earlier full-suite run crashed in unrelated kubectl TLS setup importing native `cryptography`: fatal `Illegal instruction` in this container.
+- Raw bodies still consume up to 8 MiB each before authorization. Concurrent buffering, thread/connection counts, and slow-drip clients remain availability risks; no aggregate admission limit was added. No concurrent exhaustion/OOM test was attempted.
+- Live AWS checksum acceptance, MLflow cleanup, and XML interpretation equivalence remain unverified. Dedicated differential tests for comments/processing instructions within keys, CDATA/reference combinations, and line-ending normalization remain gaps, not proven bypasses.
+- Temporary detailed reports: `/tmp/fix-s3-delete-security-audit.md` and `/tmp/fix-s3-delete-incremental-review.md`. Durable findings, decisions, and limitations are recorded above.

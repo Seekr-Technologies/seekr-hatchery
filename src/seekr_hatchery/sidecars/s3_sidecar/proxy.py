@@ -239,8 +239,7 @@ class _S3ProxyHandler(http.server.BaseHTTPRequestHandler):
                 self._error(400, "incomplete bulk delete body")
                 return
             body = io.BytesIO(delete_payload)
-        targets = policy.policy_targets(self.command, self.path, self.headers, delete_payload)
-        if not policy.rules_allow(profile.rules, targets):
+        if not policy.request_allowed(self.command, self.path, self.headers, profile.rules, delete_payload):
             logger.info("s3 proxy: %s %s denied by profile policy", self.command, self._log_path())
             self._error(403, "S3 proxy policy denied request")
             return
