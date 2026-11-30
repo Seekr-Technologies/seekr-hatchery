@@ -9,6 +9,7 @@ import time
 from email.parser import BytesParser
 from pathlib import Path
 
+import pytest
 from botocore.credentials import Credentials
 
 from seekr_hatchery.sidecars.s3_sidecar import S3Config, credentials, proxy
@@ -175,6 +176,87 @@ class TestS3Proxy:
             response = connection.getresponse()
             assert (response.status, response.read()) == (403, b'{"error":"S3 proxy policy denied request"}')
 
+        assert pool.calls == []
+
+    @pytest.mark.parametrize(
+        ("keys", "permissions", "status"),
+        [
+            (["team-a/one", "team-a/two"], ["DELETE"], 200),
+            (["team-a/one", "team-b/two"], ["DELETE"], 403),
+            (["team-a/one"], ["WRITE"], 403),
+            (["team-a/one"], [], 403),
+        ],
+    )
+    def test_bulk_delete_authorizes_entire_batch_before_forwarding(
+        self, keys: list[str], permissions: list[str], status: int
+    ) -> None:
+        pool = _Pool()
+        rules = (
+            S3Config(
+                profiles={"development": {"rules": [{"path": "s3://artifacts/team-a/", "permissions": permissions}]}}
+            )
+            .profiles["development"]
+            .rules
+            if permissions
+            else []
+        )
+        body = (
+            '<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            + "".join(f"<Object><Key>{key}</Key></Object>" for key in keys)
+            + "</Delete>"
+        ).encode()
+        target = "/artifacts?delete&x-id=DeleteObjects"
+        with proxy.s3_server({"development": (_profile(), rules)}, _pool=pool) as server:
+            connection = http.client.HTTPConnection("127.0.0.1", server.port)
+            headers = {**_auth_headers(server.profiles["development"]), "Content-MD5": "preserved-checksum"}
+            connection.request("POST", target, body, headers)
+            response = connection.getresponse()
+            expected = b"ok" if status == 200 else b'{"error":"S3 proxy policy denied request"}'
+            assert (response.status, response.read()) == (status, expected)
+
+        assert pool.calls == (
+            [
+                {
+                    "method": "POST",
+                    "url": f"https://s3.us-west-2.amazonaws.com{target}",
+                    "headers": pool.calls[0]["headers"],
+                    "body": body,
+                    "chunked": False,
+                    "timeout": proxy._UPSTREAM_TIMEOUT,
+                }
+            ]
+            if status == 200
+            else []
+        )
+        if status == 200:
+            assert pool.calls[0]["headers"]["Content-MD5"] == "preserved-checksum"
+            assert "AKIAHOSTCREDENTIAL" in pool.calls[0]["headers"]["Authorization"]
+
+    def test_bulk_delete_denies_malformed_xml_before_forwarding(self) -> None:
+        pool = _Pool()
+        rules = (
+            S3Config(profiles={"development": {"rules": [{"path": "s3://artifacts", "permissions": ["DELETE"]}]}})
+            .profiles["development"]
+            .rules
+        )
+        with proxy.s3_server({"development": (_profile(), rules)}, _pool=pool) as server:
+            connection = http.client.HTTPConnection("127.0.0.1", server.port)
+            connection.request("POST", "/artifacts?delete", b"<Delete/>", _auth_headers(server.profiles["development"]))
+            response = connection.getresponse()
+            assert (response.status, response.read()) == (403, b'{"error":"S3 proxy policy denied request"}')
+        assert pool.calls == []
+
+    def test_bulk_delete_rejects_oversize_body_without_reading_or_forwarding(self) -> None:
+        pool = _Pool()
+        with proxy.s3_server(_resolved_profiles(), _pool=pool) as server:
+            connection = http.client.HTTPConnection("127.0.0.1", server.port)
+            headers = {
+                **_auth_headers(server.profiles["development"]),
+                "Content-Length": str(8 * 1024 * 1024 + 1),
+            }
+            connection.request("POST", "/artifacts?delete", headers=headers)
+            response = connection.getresponse()
+            assert (response.status, response.read()) == (413, b'{"error":"bulk delete body exceeds 8 MiB limit"}')
         assert pool.calls == []
 
     def test_streams_body_and_re_signs_encoded_path_and_query_upstream(self) -> None:

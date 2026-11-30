@@ -6,6 +6,7 @@ import configparser
 import contextlib
 import hmac
 import http.server
+import io
 import logging
 import re
 import socket
@@ -41,6 +42,7 @@ _HOP_BY_HOP_HEADERS = frozenset(
 )
 _AUTH_CREDENTIAL_RE = re.compile(r"^AWS4-HMAC-SHA256\s+Credential=([^/,\s]+)/")
 _STREAM_CHUNK_SIZE = 64 * 1024
+_MAX_DELETE_BODY_SIZE = 8 * 1024 * 1024
 _CLIENT_TIMEOUT_SECONDS = 60
 _UPSTREAM_TIMEOUT = urllib3.Timeout(connect=10, read=60)
 
@@ -197,7 +199,7 @@ class _S3ProxyHandler(http.server.BaseHTTPRequestHandler):
             return None
         return profile
 
-    def _request_body(self) -> _LimitedBody | None:
+    def _request_body(self, max_length: int | None = None) -> _LimitedBody | None:
         if self.headers.get("Transfer-Encoding"):
             self._error(400, "chunked request bodies are not supported by the S3 proxy")
             return None
@@ -215,6 +217,9 @@ class _S3ProxyHandler(http.server.BaseHTTPRequestHandler):
         if length < 0:
             self._error(400, "invalid Content-Length")
             return None
+        if max_length is not None and length > max_length:
+            self._error(413, "bulk delete body exceeds 8 MiB limit")
+            return None
         return _LimitedBody(self.rfile, length)
 
     def _proxy(self) -> None:
@@ -223,14 +228,26 @@ class _S3ProxyHandler(http.server.BaseHTTPRequestHandler):
             logger.info("s3 proxy: %s %s rejected synthetic credentials", self.command, self._log_path())
             self._error(403, "invalid synthetic S3 credentials")
             return
-        targets = policy.policy_targets(self.command, self.path, self.headers)
+        body: _LimitedBody | io.BytesIO | None = None
+        delete_payload = b""
+        if policy.is_bulk_delete_request(self.command, self.path):
+            body = self._request_body(max_length=_MAX_DELETE_BODY_SIZE)
+            if body is None:
+                return
+            delete_payload = body.read()
+            if len(delete_payload) != int(self.headers.get("Content-Length", "0")):
+                self._error(400, "incomplete bulk delete body")
+                return
+            body = io.BytesIO(delete_payload)
+        targets = policy.policy_targets(self.command, self.path, self.headers, delete_payload)
         if not policy.rules_allow(profile.rules, targets):
             logger.info("s3 proxy: %s %s denied by profile policy", self.command, self._log_path())
             self._error(403, "S3 proxy policy denied request")
             return
-        body = self._request_body()
         if body is None:
-            return
+            body = self._request_body()
+            if body is None:
+                return
         parsed = urlsplit(profile.resolved.endpoint_url)
         url = f"{profile.resolved.endpoint_url}{self.path}"
         headers = _forward_headers(self.headers, parsed.netloc)

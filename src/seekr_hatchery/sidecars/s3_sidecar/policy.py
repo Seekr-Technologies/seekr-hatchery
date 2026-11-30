@@ -1,6 +1,7 @@
 """Path-policy classification for proxied S3 data-plane requests."""
 
 import http.client
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -30,10 +31,57 @@ def _copy_source(value: str) -> tuple[str, str] | None:
     return _bucket_and_key(source.path)
 
 
+class _DeleteTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise ValueError("DTD declarations are not allowed")
+
+
+def is_bulk_delete_request(method: str, request_target: str) -> bool:
+    """Identify the supported bucket-level DeleteObjects request shape."""
+    parsed = urlsplit(request_target)
+    resource = _bucket_and_key(parsed.path)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    query.pop("x-id", None)
+    return method == "POST" and resource is not None and not resource[1] and query == {"delete": [""]}
+
+
+def _delete_targets(bucket: str, body: bytes) -> list[PolicyTarget] | None:
+    try:
+        root = ET.fromstring(body, parser=ET.XMLParser(target=_DeleteTreeBuilder()))
+    except (ET.ParseError, ValueError, LookupError):
+        return None
+    namespace = "{http://s3.amazonaws.com/doc/2006-03-01/}" if root.tag.startswith("{") else ""
+    if root.tag != f"{namespace}Delete" or root.attrib:
+        return None
+    targets = []
+    quiet_seen = False
+    for child in root:
+        if child.attrib:
+            return None
+        if child.tag == f"{namespace}Quiet":
+            if quiet_seen or len(child) or child.text not in {"true", "false"}:
+                return None
+            quiet_seen = True
+            continue
+        if child.tag != f"{namespace}Object":
+            return None
+        fields = list(child)
+        keys = [field for field in fields if field.tag == f"{namespace}Key"]
+        versions = [field for field in fields if field.tag == f"{namespace}VersionId"]
+        if len(keys) != 1 or len(versions) > 1 or len(fields) != len(keys) + len(versions):
+            return None
+        if any(field.attrib or len(field) for field in fields) or not keys[0].text:
+            return None
+        # XML text is already decoded; percent escapes are literal S3 key characters.
+        targets.append(PolicyTarget("DELETE", bucket, keys[0].text))
+    return targets if 1 <= len(targets) <= 1000 else None
+
+
 def policy_targets(
     method: str,
     request_target: str,
     headers: http.client.HTTPMessage,
+    body: bytes = b"",
 ) -> list[PolicyTarget] | None:
     """Classify supported S3 data-plane requests; return None when ambiguous."""
     parsed = urlsplit(request_target)
@@ -44,6 +92,9 @@ def policy_targets(
     query = parse_qs(parsed.query, keep_blank_values=True)
     query.pop("x-id", None)
     query_keys = set(query)
+
+    if is_bulk_delete_request(method, request_target):
+        return _delete_targets(bucket, body)
 
     if not key:
         list_keys = {

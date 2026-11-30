@@ -1,38 +1,33 @@
 # Task: fix-s3-delete
 
-**Status**: in-progress
+**Status**: complete
 **Branch**: fix-s3-delete
 **Created**: 2026-11-30 09:23
 
 ## Objective
 
-S3 bulk delete through the proxy is broken.
-
- Sandbox S3 bulk deletion returns 403 while single-object deletion succeeds.
-
- Using the same credentials, SDK and permitted s3://seekr-ml-taw/seekr-chain/ prefix:
-
- 1. Create/read a test object → succeeds.
- 2. sfs.delete(directory_prefix) → S3 DeleteObjects, HTTP 403.
- 3. sfs.delete(object_path) → S3 DeleteObject, succeeds.
-
- The same bulk-delete failure blocks MLflow integration-test cleanup despite [READ, LIST, WRITE, DELETE].
-
- Check sandbox handling of POST /<bucket>?delete: parse the XML object keys and authorize each full object path as DELETE, rather than treating it as a generic POST/WRITE or
- bucket-level operation.
-
- The probe is cleaned up. Proxy handling is strongly implicated, but logs haven’t confirmed the exact rejection branch.
-
-## Agreed Plan
-
-*(To be filled in after planning discussion)*
-
-## Progress Log
-
-*(Steps will appear here once the plan is agreed)*
+Fix sandbox S3 bulk deletion returning 403 despite successful single-object deletion and DELETE permission on the requested prefix.
 
 ## Summary
 
-*(Fill in on completion — then remove Agreed Plan and Progress Log above.
-Cover: key decisions made, patterns established, files changed, gotchas,
-and anything a future agent working in this repo should know.)*
+### Decision and rationale
+
+The policy classifier did not recognize bucket-level `POST /<bucket>?delete`; with configured rules it returned no targets and the proxy rejected the request before reading its XML body. This explains the reported behavior at the code level; no live AWS probe was run.
+
+DeleteObjects now produces a DELETE target for every XML object key. Every target must match an additive bucket/prefix rule; a single denied key rejects the entire batch before upstream contact. WRITE or bucket-level permission is not required.
+
+### Implementation
+
+- `src/seekr_hatchery/sidecars/s3_sidecar/policy.py`: recognize unambiguous DeleteObjects requests, including SDK `x-id`; parse standard namespaced or unnamespaced XML with optional VersionId and Quiet. Reject malformed/ambiguous structures, DTDs, unknown encodings, empty batches, and batches exceeding S3's 1,000-object limit.
+- XML keys remain literal decoded XML text: do not URL-decode percent escapes or normalize key paths. Object versions use the same path-level DELETE authorization.
+- `src/seekr_hatchery/sidecars/s3_sidecar/proxy.py`: buffer only bulk-delete bodies, capped at 8 MiB, validate framing, authorize before forwarding, and replay original bytes so checksum headers remain valid. Ordinary object uploads remain streaming.
+- Absent rules still preserve host permissions, including upstream validation of unsupported payloads; the bulk-delete transport size limit applies regardless.
+- Regression tests in `tests/sidecars/s3_sidecar/test_s3_policy.py` and `test_s3_proxy.py` cover DELETE-only access, mixed allowed/denied batches, WRITE-only rejection, versions, namespaces, literal keys, malformed XML/query shapes, and size limits.
+- Updated `docs/sidecars/s3.md` and `README.md` to document bulk-delete support and limits.
+
+### Validation and limitations
+
+- 76 S3 tests pass; Ruff lint and formatting checks pass; diff whitespace checks pass.
+- Broader suite excluding `tests/test_kubectl_sidecar.py`: 1,476 passed, 46 skipped (before the final additional unknown-encoding regression).
+- Full suite crashed in unrelated kubectl TLS setup while importing native `cryptography` code: fatal `Illegal instruction` in this container. No Python assertion failures preceded that crash.
+- Live sandbox/MLflow cleanup against AWS remains unverified.

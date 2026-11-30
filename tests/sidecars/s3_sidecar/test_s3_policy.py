@@ -52,6 +52,54 @@ class TestS3Policy:
     def test_rejects_administrative_bulk_and_ambiguous_operations(self, method: str, target: str) -> None:
         assert policy.policy_targets(method, target, self._headers()) is None
 
+    @pytest.mark.parametrize("namespace", ["", ' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"'])
+    @pytest.mark.parametrize("query", ["?delete", "?delete=&x-id=DeleteObjects"])
+    def test_bulk_delete_classifies_every_literal_xml_key(self, namespace: str, query: str) -> None:
+        body = (
+            f"<Delete{namespace}><Object><Key>team-a/a&amp;b</Key><VersionId>v1</VersionId></Object>"
+            "<Object><Key>team-a/%2F+雪</Key></Object><Quiet>true</Quiet></Delete>"
+        ).encode()
+        assert policy.policy_targets("POST", f"/artifacts{query}", self._headers(), body) == [
+            policy.PolicyTarget("DELETE", "artifacts", "team-a/a&b"),
+            policy.PolicyTarget("DELETE", "artifacts", "team-a/%2F+雪"),
+        ]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"",
+            b"<Delete>",
+            b'<?xml version="1.0" encoding="unknown-encoding"?><Delete/>',
+            b"<Delete/>",
+            b"<Other><Object><Key>team-a/file</Key></Object></Other>",
+            b"<Delete><Object/></Delete>",
+            b"<Delete><Object><Key/></Object></Delete>",
+            b"<Delete><Object><Key>a</Key><Key>b</Key></Object></Delete>",
+            b"<Delete><Object><Key>a<Extra/></Key></Object></Delete>",
+            b"<Delete><Unknown><Key>a</Key></Unknown></Delete>",
+            b'<Delete xmlns="urn:other"><Object><Key>a</Key></Object></Delete>',
+            b'<!DOCTYPE Delete [<!ENTITY key "team-a/file">]><Delete><Object><Key>&key;</Key></Object></Delete>',
+            ("<!DOCTYPE Delete><Delete><Object><Key>a</Key></Object></Delete>").encode("utf-16"),
+            b"<Delete>" + b"<Object><Key>a</Key></Object>" * 1001 + b"</Delete>",
+        ],
+    )
+    def test_bulk_delete_rejects_invalid_or_ambiguous_xml(self, body: bytes) -> None:
+        assert policy.policy_targets("POST", "/artifacts?delete", self._headers(), body) is None
+
+    @pytest.mark.parametrize(
+        ("method", "target"),
+        [
+            ("POST", "/artifacts/key?delete"),
+            ("GET", "/artifacts?delete"),
+            ("POST", "/artifacts?delete&acl"),
+            ("POST", "/artifacts?delete&delete"),
+            ("POST", "/artifacts?delete=yes"),
+        ],
+    )
+    def test_bulk_delete_rejects_ambiguous_request_shapes(self, method: str, target: str) -> None:
+        body = b"<Delete><Object><Key>team-a/file</Key></Object></Delete>"
+        assert policy.policy_targets(method, target, self._headers(), body) is None
+
     def test_rules_require_bucket_prefix_and_permission(self) -> None:
         rules = (
             S3Config(
