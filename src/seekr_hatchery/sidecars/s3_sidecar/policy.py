@@ -1,6 +1,8 @@
 """Path-policy classification for proxied S3 data-plane requests."""
 
 import http.client
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -30,10 +32,149 @@ def _copy_source(value: str) -> tuple[str, str] | None:
     return _bucket_and_key(source.path)
 
 
+class _DeleteValidator:
+    """Bounded XML event state; never constructs a document tree."""
+
+    def __init__(self, accept_key: Callable[[str], bool]) -> None:
+        self._accept_key = accept_key
+        self.events = 0
+        self._stack: list[str] = []
+        self._namespace = ""
+        self._objects = 0
+        self._quiet_seen = False
+        self._fields: set[str] = set()
+        self._text = ""
+        self._text_bytes = 0
+
+    def start(self, tag: str, attributes: dict[str, str]) -> None:
+        self.events += 1
+        if attributes:
+            raise ValueError("attributes are not supported")
+        depth = len(self._stack)
+        if depth == 0:
+            self._namespace = "{http://s3.amazonaws.com/doc/2006-03-01/}" if tag.startswith("{") else ""
+            allowed = {"Delete"}
+        elif depth == 1:
+            allowed = {"Object", "Quiet"}
+        elif depth == 2 and self._stack[-1] == "Object":
+            allowed = {"Key", "VersionId"} - self._fields
+        else:
+            raise ValueError("unexpected nesting")
+        name = tag.removeprefix(self._namespace)
+        if name not in allowed or tag != f"{self._namespace}{name}":
+            raise ValueError("unexpected element")
+        if name == "Object":
+            self._objects += 1
+            if self._objects > 1000:
+                raise ValueError("too many objects")
+            self._fields = set()
+        elif name == "Quiet":
+            if self._quiet_seen:
+                raise ValueError("duplicate Quiet")
+            self._quiet_seen = True
+        elif name in {"Key", "VersionId"}:
+            self._fields.add(name)
+        self._text = ""
+        self._text_bytes = 0
+        self._stack.append(name)
+
+    def data(self, text: str) -> None:
+        self.events += 1
+        name = self._stack[-1] if self._stack else ""
+        if name not in {"Key", "VersionId", "Quiet"}:
+            if text.strip():
+                raise ValueError("unexpected text")
+            return
+        self._text_bytes += len(text.encode("utf-8"))
+        limit = 5 if name == "Quiet" else 1024
+        if self._text_bytes > limit:
+            raise ValueError("field text exceeds limit")
+        self._text += text
+
+    def end(self, tag: str) -> None:
+        self.events += 1
+        name = self._stack.pop()
+        if name == "Key" and (not self._text or not self._accept_key(self._text)):
+            raise ValueError("empty or denied key")
+        if name == "Object" and "Key" not in self._fields:
+            raise ValueError("missing key")
+        if name == "Quiet" and self._text not in {"true", "false"}:
+            raise ValueError("invalid Quiet")
+        self._text = ""
+        self._text_bytes = 0
+
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise ValueError("DTD declarations are not allowed")
+
+    def close(self) -> None:
+        if not self._objects:
+            raise ValueError("empty batch")
+
+
+def _process_delete(body: bytes, accept_key: Callable[[str], bool]) -> bool:
+    validator = _DeleteValidator(accept_key)
+    parser = ET.XMLParser(target=validator)
+    stalled_bytes = 0
+    try:
+        for offset in range(0, len(body), 16 * 1024):
+            chunk = body[offset : offset + 16 * 1024]
+            events = validator.events
+            parser.feed(chunk)
+            stalled_bytes = stalled_bytes + len(chunk) if events == validator.events else 0
+            # Expat may buffer unfinished tags/attributes/comments before emitting an event.
+            if stalled_bytes > 64 * 1024:
+                return False
+        parser.close()
+    except (ET.ParseError, ValueError, LookupError):
+        return False
+    return True
+
+
+def is_bulk_delete_request(method: str, request_target: str) -> bool:
+    """Identify the supported bucket-level DeleteObjects request shape."""
+    parsed = urlsplit(request_target)
+    resource = _bucket_and_key(parsed.path)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    query.pop("x-id", None)
+    return method == "POST" and resource is not None and not resource[1] and query == {"delete": [""]}
+
+
+def _delete_targets(bucket: str, body: bytes) -> list[PolicyTarget] | None:
+    targets: list[PolicyTarget] = []
+
+    def collect(key: str) -> bool:
+        targets.append(PolicyTarget("DELETE", bucket, key))
+        return True
+
+    return targets if _process_delete(body, collect) else None
+
+
+def request_allowed(
+    method: str,
+    request_target: str,
+    headers: http.client.HTTPMessage,
+    rules: list[S3Rule] | None,
+    body: bytes = b"",
+) -> bool:
+    """Authorize a complete request, stopping XML processing at the first denied key."""
+    if rules is None:
+        return True
+    if not rules:
+        return False
+    if is_bulk_delete_request(method, request_target):
+        resource = _bucket_and_key(urlsplit(request_target).path)
+        assert resource is not None
+        bucket, _ = resource
+        # XML text is decoded by the parser; percent escapes remain literal key characters.
+        return _process_delete(body, lambda key: rules_allow(rules, [PolicyTarget("DELETE", bucket, key)]))
+    return rules_allow(rules, policy_targets(method, request_target, headers))
+
+
 def policy_targets(
     method: str,
     request_target: str,
     headers: http.client.HTTPMessage,
+    body: bytes = b"",
 ) -> list[PolicyTarget] | None:
     """Classify supported S3 data-plane requests; return None when ambiguous."""
     parsed = urlsplit(request_target)
@@ -44,6 +185,9 @@ def policy_targets(
     query = parse_qs(parsed.query, keep_blank_values=True)
     query.pop("x-id", None)
     query_keys = set(query)
+
+    if is_bulk_delete_request(method, request_target):
+        return _delete_targets(bucket, body)
 
     if not key:
         list_keys = {
